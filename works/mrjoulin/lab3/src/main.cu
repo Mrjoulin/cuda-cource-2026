@@ -79,7 +79,11 @@ void PrintUsage(const char* program) {
       "                             texture object over a CUDA array\n"
       "                   texture-shared - as shared, but the tile is loaded\n"
       "                                    from the texture\n"
-      "  --block <WxH>    thread block shape, default %dx%d, W*H <= 1024\n"
+      "                   shuffle - horizontal neighbours of the window come\n"
+      "                             from other lanes of the warp with "
+      "shuffles\n"
+      "  --block <WxH>    thread block shape, default %dx%d, W*H <= 1024;\n"
+      "                   shuffle needs W %% 32 == 0 (one warp per row)\n"
       "  --rows <N>       pixels per thread along a column: 1, 2, 4 or 8,\n"
       "                   default %d\n"
       "\n"
@@ -98,7 +102,8 @@ Mode ParseMode(const std::string& name) {
     }
   }
   throw InputError("unknown mode '" + name +
-                   "' (use global, shared, texture or texture-shared)");
+                   "' (use global, shared, texture, texture-shared or "
+                   "shuffle)");
 }
 
 int ParsePositive(const std::string& text) {
@@ -154,6 +159,11 @@ Options ParseArgs(const std::vector<std::string>& args) {
   }
   if (options.input_path.empty() || options.output_path.empty()) {
     throw InputError("--input and --output are required");
+  }
+  // The shuffle kernel exchanges neighbours inside a warp, so a warp must
+  // cover one row of the image: block.x has to be a multiple of 32.
+  if (options.mode == Mode::Shuffle && options.block.x % 32 != 0) {
+    throw InputError("mode 'shuffle' needs a --block with W % 32 == 0");
   }
   return options;
 }

@@ -24,6 +24,9 @@ namespace {
 
 constexpr int gray_block_size = 256;
 constexpr float max_magnitude = 255.0f;
+// Full warp mask and warp width for the lane exchanges of SobelShuffle.
+constexpr unsigned full_mask = 0xffffffffu;
+constexpr int warp_size = 32;
 
 // ---------------------------------------------------------------------------
 // 3x3 window and the filter
@@ -68,7 +71,7 @@ __device__ __forceinline__ std::uint8_t Sobel(const Row& top, const Row& mid,
 }
 
 // ---------------------------------------------------------------------------
-// Loading window rows: global memory, texture, shared tile
+// Loading window rows: global memory, texture, shared tile, warp shuffles
 // ---------------------------------------------------------------------------
 
 // Columns x - 1, x and x + 1 of image row y, with both coordinates clamped
@@ -80,6 +83,32 @@ __device__ __forceinline__ Row LoadClampedRow(const std::uint8_t* gray,
   const int clamped_y = min(max(y, 0), height - 1);
   const std::uint8_t* row = gray + PixelIndex(0, clamped_y, width);
   return {row[max(x - 1, 0)], row[x], row[min(x + 1, width - 1)]};
+}
+
+// Row of the window for one lane of a warp: one global load for the center
+// pixel, the horizontal neighbours arrive from the neighbouring lanes with
+// shuffles. blockDim.x is a multiple of 32, so the lanes of a warp hold one
+// run of consecutive x and the exchange gives the real neighbours. Lane 0 has
+// no left lane and lane 31 no right one, they load their extreme pixels from
+// global memory instead. Threads outside the image read clamped coordinates
+// and join the exchange; their result is discarded by the kernel.
+__device__ __forceinline__ Row ShuffleRow(const std::uint8_t* __restrict__ gray,
+                                          int width, int height, int x, int y,
+                                          int lane) {
+  const int clamped_x = min(max(x, 0), width - 1);
+  const int clamped_y = min(max(y, 0), height - 1);
+  const int center = gray[PixelIndex(clamped_x, clamped_y, width)];
+  const int left = __shfl_up_sync(full_mask, center, 1);
+  const int right = __shfl_down_sync(full_mask, center, 1);
+  if (lane == 0) {
+    return {gray[PixelIndex(min(max(x - 1, 0), width - 1), clamped_y, width)],
+            center, right};
+  }
+  if (lane == warp_size - 1) {
+    return {left, center,
+            gray[PixelIndex(min(x + 1, width - 1), clamped_y, width)]};
+  }
+  return {left, center, right};
 }
 
 // Pixel at (x, y) as one byte, read with tex2D. The border address mode
@@ -247,6 +276,33 @@ __global__ void SobelShared(Source source, std::uint8_t* __restrict__ edges,
   }
 }
 
+// Same register window as SobelGlobal, but each new row costs one global
+// load per thread: the horizontal neighbours of the window come from the
+// neighbouring lanes of the warp (SobelShuffle needs blockDim.x % 32 == 0).
+// No thread returns before the last shuffle: threads outside the image keep
+// reading clamped pixels and exchanging them, and skip only the write.
+template <int rows>
+__global__ void SobelShuffle(const std::uint8_t* __restrict__ gray,
+                             std::uint8_t* __restrict__ edges, int width,
+                             int height) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int first_y = (blockIdx.y * blockDim.y + threadIdx.y) * rows;
+  const int lane = static_cast<int>(threadIdx.x) % warp_size;
+  Row top = ShuffleRow(gray, width, height, x, first_y - 1, lane);
+  Row mid = ShuffleRow(gray, width, height, x, first_y, lane);
+#pragma unroll
+  for (int i = 0; i < rows; ++i) {
+    const int y = first_y + i;
+    const Row bottom = ShuffleRow(gray, width, height, x, y + 1, lane);
+    if (x < width && y < height) {
+      const bool inside = IsInterior(x, y, width, height);
+      edges[PixelIndex(x, y, width)] = inside ? Sobel(top, mid, bottom) : 0;
+    }
+    top = mid;
+    mid = bottom;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Host side
 // ---------------------------------------------------------------------------
@@ -275,6 +331,9 @@ void LaunchSobelRows(Mode mode, const std::uint8_t* d_gray,
       SobelShared<rows>
           <<<grid, block, tile_bytes>>>(texture, d_edges, width, height);
       break;
+    case Mode::Shuffle:
+      SobelShuffle<rows><<<grid, block>>>(d_gray, d_edges, width, height);
+      break;
   }
 }
 
@@ -290,6 +349,8 @@ const char* ModeName(Mode mode) {
       return "texture";
     case Mode::TextureShared:
       return "texture-shared";
+    case Mode::Shuffle:
+      return "shuffle";
   }
   return "unknown";
 }
@@ -315,6 +376,9 @@ void LaunchGrayscale(const std::uint8_t* d_rgb, std::uint8_t* d_gray, int width,
 void LaunchSobel(Mode mode, const std::uint8_t* d_gray,
                  cudaTextureObject_t texture, std::uint8_t* d_edges, int width,
                  int height, dim3 block, int rows_per_thread) {
+  if (mode == Mode::Shuffle && block.x % warp_size != 0) {
+    throw RuntimeFailure("shuffle mode needs a block with x % 32 == 0");
+  }
   switch (rows_per_thread) {
     case 1:
       LaunchSobelRows<1>(mode, d_gray, texture, d_edges, width, height, block);

@@ -18,16 +18,17 @@ namespace lab3 {
 
 /** Where the filter reads the 3x3 neighbourhood from. */
 enum class Mode {
-  Global,       /**< every thread reads its pixels from global memory */
-  Shared,       /**< the block stages a tile with a 1-pixel halo in shared */
-  Texture,      /**< every thread reads its pixels with tex2D */
-  TextureShared /**< as Shared, but the tile is loaded with tex2D */
+  Global,        /**< every thread reads its pixels from global memory */
+  Shared,        /**< the block stages a tile with a 1-pixel halo in shared */
+  Texture,       /**< every thread reads its pixels with tex2D */
+  TextureShared, /**< as Shared, but the tile is loaded with tex2D */
+  Shuffle /**< horizontal neighbours come from other lanes with shuffles */
 };
 
 constexpr Mode all_modes[] = {Mode::Global, Mode::Shared, Mode::Texture,
-                              Mode::TextureShared};
+                              Mode::TextureShared, Mode::Shuffle};
 
-/** Command line name: global, shared, texture or texture-shared. */
+/** Command line name: global, shared, texture, texture-shared or shuffle. */
 const char* ModeName(Mode mode);
 
 /** True for the modes that need a GrayTexture. */
@@ -53,6 +54,7 @@ void LaunchGrayscale(const std::uint8_t* d_rgb, std::uint8_t* d_gray, int width,
  * computes rows_per_thread vertically adjacent pixels, so a block covers
  * block.x x (block.y * rows_per_thread) pixels. The texture modes read
  * `texture`, the others read d_gray; the unused one may be null or 0.
+ * Shuffle additionally requires block.x % 32 == 0 (one warp per row).
  */
 void LaunchSobel(Mode mode, const std::uint8_t* d_gray,
                  cudaTextureObject_t texture, std::uint8_t* d_edges, int width,

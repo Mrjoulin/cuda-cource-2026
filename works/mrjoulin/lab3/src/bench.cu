@@ -178,6 +178,11 @@ void TimeSize(int width, int height, const Sweep& sweep) {
 
   for (const Mode mode : all_modes) {
     for (const dim3& block : sweep.blocks) {
+      // shuffle exchanges neighbours inside a warp, so block.x % 32 != 0
+      // cannot run it; skip instead of failing the whole sweep.
+      if (mode == Mode::Shuffle && block.x % 32 != 0) {
+        continue;
+      }
       for (const int rows : sweep.rows) {
         const Stats ms =
             TimeSobel(mode, block, rows, buffers, width, height, sweep.repeats);

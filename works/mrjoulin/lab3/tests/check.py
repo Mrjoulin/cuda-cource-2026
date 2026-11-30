@@ -1,7 +1,8 @@
 """End-to-end check of build/submission against a SciPy reference.
 
-Writes test PNGs to a temporary folder, runs the program in both modes with
-several block shapes and rows per thread, then compares the output pixels with the reference.
+Writes test PNGs to a temporary folder, runs the program in all modes with
+several block shapes and rows per thread, then compares the output pixels
+with the reference.
 Also checks the exit codes on bad arguments and unsupported inputs.
 
 Usage: python tests/check.py [--binary build/submission] [--image data/itmo-mac.png]
@@ -19,7 +20,7 @@ from PIL import Image
 from scipy import ndimage
 
 TOLERANCE = 5  # max allowed difference inside the frame, from the task
-MODES = ("global", "shared", "texture", "texture-shared")
+MODES = ("global", "shared", "texture", "texture-shared", "shuffle")
 # (block, rows); None keeps the program default (32x8, 8 rows)
 CONFIGS = ((None, None), ("32x8", "1"), ("16x16", "2"), ("32x32", "4"), ("7x5", "8"), ("7x5", "1"))
 EXPECTED: dict[Path, np.ndarray] = {}  # reference output for every written test PNG
@@ -102,6 +103,9 @@ def check_images(binary: str, photo: str, folder: Path) -> int:
         channels = 1 if pixels.ndim == 2 else 3
         for mode in MODES:
             for block, rows in CONFIGS:
+                # shuffle needs block.x % 32 == 0, the others run everywhere
+                if mode == "shuffle" and block is not None and int(block.split("x")[0]) % 32 != 0:
+                    continue
                 stats = run_case(binary, input_path, mode, block, rows)
                 ok = stats is not None and stats[0] and stats[1] <= TOLERANCE
                 failures += not ok
@@ -133,6 +137,11 @@ def check_errors(binary: str, folder: Path) -> int:
         ("missing input file", ["--input", folder / "nope.png", "--output", out], 2),
         ("unknown mode", ["--input", ok, "--output", out, "--mode", "fast"], 2),
         ("block 64x32", ["--input", ok, "--output", out, "--block", "64x32"], 2),
+        (
+            "shuffle with block 16x16",
+            ["--input", ok, "--output", out, "--mode", "shuffle", "--block", "16x16"],
+            2,
+        ),
         ("rows 3", ["--input", ok, "--output", out, "--rows", "3"], 2),
         ("unknown flag", ["--input", ok, "--output", out, "--fast", "1"], 2),
         ("output is a folder", ["--input", ok, "--output", folder], 1),
