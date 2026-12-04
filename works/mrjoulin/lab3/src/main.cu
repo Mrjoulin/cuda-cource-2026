@@ -19,13 +19,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
-#include <memory>
 #include <string>
 #include <vector>
 
 #include "cuda_utils.h"
 #include "errors.h"
-#include "gray_texture.h"
 #include "image_io.h"
 
 namespace lab3 {
@@ -50,7 +48,6 @@ struct StageTimes {
   double read_ms = 0.0;
   float upload_ms = 0.0f;
   float gray_ms = 0.0f;
-  float texture_ms = 0.0f;
   float sobel_ms = 0.0f;
   float download_ms = 0.0f;
   double write_ms = 0.0;
@@ -75,15 +72,12 @@ void PrintUsage(const char* program) {
       "                            global memory (default)\n"
       "                   shared - the block loads a tile with a 1-pixel halo\n"
       "                            into shared memory first\n"
-      "                   texture - as global, but reads go through a\n"
-      "                             texture object over a CUDA array\n"
-      "                   texture-shared - as shared, but the tile is loaded\n"
-      "                                    from the texture\n"
       "                   shuffle - horizontal neighbours of the window come\n"
       "                             from other lanes of the warp with "
       "shuffles\n"
       "  --block <WxH>    thread block shape, default %dx%d, W*H <= 1024;\n"
       "                   shuffle needs W %% 32 == 0 (one warp per row)\n"
+      "                   shared only runs with 32x8\n"
       "  --rows <N>       pixels per thread along a column: 1, 2, 4 or 8,\n"
       "                   default %d\n"
       "\n"
@@ -102,8 +96,7 @@ Mode ParseMode(const std::string& name) {
     }
   }
   throw InputError("unknown mode '" + name +
-                   "' (use global, shared, texture, texture-shared or "
-                   "shuffle)");
+                   "' (use global, shared or shuffle)");
 }
 
 int ParsePositive(const std::string& text) {
@@ -135,6 +128,19 @@ int ParseRows(const std::string& text) {
   return rows;
 }
 
+// The shuffle kernel exchanges neighbours inside a warp, so a warp must cover
+// one row of the image. The shared kernel has a compile-time 32x8 tile.
+void CheckBlockForMode(const Options& options) {
+  if (options.mode == Mode::Shuffle && options.block.x % 32 != 0) {
+    throw InputError("mode 'shuffle' needs a --block with W % 32 == 0");
+  }
+  const bool default_block =
+      options.block.x == default_block_x && options.block.y == default_block_y;
+  if (options.mode == Mode::Shared && !default_block) {
+    throw InputError("mode 'shared' only runs with --block 32x8");
+  }
+}
+
 Options ParseArgs(const std::vector<std::string>& args) {
   Options options;
   for (std::size_t i = 0; i < args.size(); i += 2) {
@@ -160,11 +166,7 @@ Options ParseArgs(const std::vector<std::string>& args) {
   if (options.input_path.empty() || options.output_path.empty()) {
     throw InputError("--input and --output are required");
   }
-  // The shuffle kernel exchanges neighbours inside a warp, so a warp must
-  // cover one row of the image: block.x has to be a multiple of 32.
-  if (options.mode == Mode::Shuffle && options.block.x % 32 != 0) {
-    throw InputError("mode 'shuffle' needs a --block with W % 32 == 0");
-  }
+  CheckBlockForMode(options);
   return options;
 }
 
@@ -202,12 +204,12 @@ void PrintRunLog(const Options& options, const Image& image,
                  const StageTimes& times) {
   std::printf(
       "mode=%s size=%dx%d channels=%d block=%ux%u rows=%d "
-      "read_ms=%.3f h2d_ms=%.3f gray_ms=%.3f texture_ms=%.3f "
+      "read_ms=%.3f h2d_ms=%.3f gray_ms=%.3f "
       "sobel_ms=%.3f d2h_ms=%.3f write_ms=%.3f output=%s\n",
       ModeName(options.mode), image.width, image.height, image.channels,
       options.block.x, options.block.y, options.rows, times.read_ms,
-      times.upload_ms, times.gray_ms, times.texture_ms, times.sobel_ms,
-      times.download_ms, times.write_ms, options.output_path.c_str());
+      times.upload_ms, times.gray_ms, times.sobel_ms, times.download_ms,
+      times.write_ms, options.output_path.c_str());
 }
 
 int Run(const Options& options) {
@@ -227,18 +229,9 @@ int Run(const Options& options) {
   GpuTimer timer;
   UploadGray(image, d_gray, timer, times);
 
-  std::unique_ptr<GrayTexture> texture;
-  if (UsesTexture(options.mode)) {
-    timer.Start();
-    texture =
-        std::make_unique<GrayTexture>(d_gray.Get(), image.width, image.height);
-    times.texture_ms = timer.StopMs();
-  }
-
-  const cudaTextureObject_t texture_object = texture ? texture->Get() : 0;
   timer.Start();
-  LaunchSobel(options.mode, d_gray.Get(), texture_object, d_edges.Get(),
-              image.width, image.height, options.block, options.rows);
+  LaunchSobel(options.mode, d_gray.Get(), d_edges.Get(), image.width,
+              image.height, options.block, options.rows);
   times.sobel_ms = timer.StopMs();
 
   timer.Start();

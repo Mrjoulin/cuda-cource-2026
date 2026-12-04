@@ -5,12 +5,10 @@
  *   bench time [--sizes WxH,...] [--blocks WxH,...] [--rows N,...]
  *              [--repeats N]
  *       Sobel kernel time for every mode, block shape and rows-per-thread
- *       value on random gray images. The texture is built before timing.
+ *       value on random gray images (shared runs only with 32x8).
  *   bench stages --input in.png --output out.png [--mode M] [--rows N]
  *                [--repeats N]
  *       Median time of every stage of the full pipeline on a real image.
- *       The texture stage (CUDA array allocation and copy) is 0 for the
- *       modes without a texture.
  */
 
 #include "sobel.h"
@@ -25,7 +23,6 @@
 #include <cstdlib>
 #include <exception>
 #include <map>
-#include <memory>
 #include <random>
 #include <sstream>
 #include <string>
@@ -33,7 +30,6 @@
 
 #include "cuda_utils.h"
 #include "errors.h"
-#include "gray_texture.h"
 #include "image_io.h"
 
 namespace lab3 {
@@ -47,6 +43,7 @@ constexpr double bytes_per_pixel = 2.0;  // one read and one write per pixel
 const char* const default_sizes =
     "640x480,1280x851,1920x1080,3840x2160,7680x4320";
 const char* const default_blocks = "8x8,16x16,32x4,32x8,32x16,32x32";
+const char* const default_rows = "1,2,4,8";
 
 using Clock = std::chrono::steady_clock;
 using Args = std::map<std::string, std::string>;
@@ -133,18 +130,11 @@ struct Sweep {
   int repeats = default_repeats;
 };
 
-// Device inputs and output of one image size.
-struct Buffers {
-  const DeviceBytes& gray;
-  const GrayTexture& texture;
-  const DeviceBytes& edges;
-};
-
-Stats TimeSobel(Mode mode, dim3 block, int rows, const Buffers& buffers,
-                int width, int height, int repeats) {
+Stats TimeSobel(Mode mode, dim3 block, int rows, const DeviceBytes& d_gray,
+                const DeviceBytes& d_edges, int width, int height,
+                int repeats) {
   const auto launch = [&] {
-    LaunchSobel(mode, buffers.gray.Get(), buffers.texture.Get(),
-                buffers.edges.Get(), width, height, block, rows);
+    LaunchSobel(mode, d_gray.Get(), d_edges.Get(), width, height, block, rows);
   };
   for (int i = 0; i < warmup_runs; ++i) {
     launch();
@@ -173,21 +163,22 @@ void TimeSize(int width, int height, const Sweep& sweep) {
   DeviceBytes d_gray(pixel_count);
   const DeviceBytes d_edges(pixel_count);
   d_gray.CopyFromHost(gray);
-  const GrayTexture texture(d_gray.Get(), width, height);
-  const Buffers buffers{d_gray, texture, d_edges};
 
   for (const Mode mode : all_modes) {
     for (const dim3& block : sweep.blocks) {
-      // shuffle exchanges neighbours inside a warp, so block.x % 32 != 0
-      // cannot run it; skip instead of failing the whole sweep.
-      if (mode == Mode::Shuffle && block.x % 32 != 0) {
+      // shuffle needs block.x % 32 == 0 and shared a 32x8 block; skip other
+      // shapes instead of failing the whole sweep.
+      const bool default_block =
+          block.x == default_block_x && block.y == default_block_y;
+      if ((mode == Mode::Shuffle && block.x % 32 != 0) ||
+          (mode == Mode::Shared && !default_block)) {
         continue;
       }
       for (const int rows : sweep.rows) {
-        const Stats ms =
-            TimeSobel(mode, block, rows, buffers, width, height, sweep.repeats);
+        const Stats ms = TimeSobel(mode, block, rows, d_gray, d_edges, width,
+                                   height, sweep.repeats);
         const double gb_s = bytes_per_pixel * pixel_count / ms.median / 1e6;
-        std::printf("%5dx%-5d %-14s %2ux%-3u %4d %9.4f %9.4f %9.4f %8.1f\n",
+        std::printf("%5dx%-5d %-8s %2ux%-3u %4d %9.4f %9.4f %9.4f %8.1f\n",
                     width, height, ModeName(mode), block.x, block.y, rows,
                     ms.median, ms.min, ms.max, gb_s);
       }
@@ -202,7 +193,7 @@ int CommandTime(const Args& args) {
        Split(Get(args, "--blocks", default_blocks))) {
     sweep.blocks.push_back(ParseShape(block));
   }
-  for (const std::string& rows : Split(Get(args, "--rows", "1"))) {
+  for (const std::string& rows : Split(Get(args, "--rows", default_rows))) {
     sweep.rows.push_back(std::stoi(rows));
   }
 
@@ -210,7 +201,7 @@ int CommandTime(const Args& args) {
       "# warmup %d, repeats %d, times in ms (median min max), GB/s"
       " = 2 bytes per pixel / median\n",
       warmup_runs, sweep.repeats);
-  std::printf("%-11s %-14s %-6s %4s %9s %9s %9s %8s\n", "size", "mode", "block",
+  std::printf("%-11s %-8s %-6s %4s %9s %9s %9s %8s\n", "size", "mode", "block",
               "rows", "median", "min", "max", "GB/s");
   for (const std::string& size : Split(Get(args, "--sizes", default_sizes))) {
     const dim3 shape = ParseShape(size);
@@ -228,7 +219,6 @@ struct StageSamples {
   std::vector<double> read;
   std::vector<double> upload;
   std::vector<double> gray;
-  std::vector<double> texture;
   std::vector<double> sobel;
   std::vector<double> download;
   std::vector<double> write;
@@ -258,18 +248,9 @@ void RunPipelineOnce(const Args& args, Mode mode, int rows, StageSamples& s) {
 
   const std::uint8_t* d_source =
       image.channels == 3 ? d_gray.Get() : d_input.Get();
-  std::unique_ptr<GrayTexture> texture;
   timer.Start();
-  if (UsesTexture(mode)) {
-    texture =
-        std::make_unique<GrayTexture>(d_source, image.width, image.height);
-  }
-  s.texture.push_back(timer.StopMs());
-
-  timer.Start();
-  LaunchSobel(mode, d_source, texture ? texture->Get() : 0, d_edges.Get(),
-              image.width, image.height, dim3(default_block_x, default_block_y),
-              rows);
+  LaunchSobel(mode, d_source, d_edges.Get(), image.width, image.height,
+              dim3(default_block_x, default_block_y), rows);
   s.sobel.push_back(timer.StopMs());
 
   timer.Start();
@@ -311,7 +292,6 @@ int CommandStages(const Args& args) {
   PrintStage("read", s.read);
   PrintStage("h2d", s.upload);
   PrintStage("gray", s.gray);
-  PrintStage("texture", s.texture);
   PrintStage("sobel", s.sobel);
   PrintStage("d2h", s.download);
   PrintStage("write", s.write);

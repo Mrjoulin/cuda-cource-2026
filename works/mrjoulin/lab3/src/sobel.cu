@@ -3,7 +3,7 @@
  * @brief Grayscale kernel, the Sobel kernels and their launch functions.
  *
  * The file goes bottom up: the 3x3 window and the filter, the ways to load a
- * window row (global memory, texture, shared tile), the kernels, and last
+ * window row (global memory, shared tile, warp shuffles), the kernels, and last
  * the host functions declared in sobel.h.
  *
  * Every Sobel kernel lets a thread compute several pixels of one column
@@ -27,6 +27,10 @@ constexpr float max_magnitude = 255.0f;
 // Full warp mask and warp width for the lane exchanges of SobelShuffle.
 constexpr unsigned full_mask = 0xffffffffu;
 constexpr int warp_size = 32;
+// SobelShared always runs 32 x 8 threads; its tile adds a 1-pixel halo.
+constexpr int tile_block_x = default_block_x;
+constexpr int tile_block_y = default_block_y;
+constexpr int tile_width = tile_block_x + 2;
 
 // ---------------------------------------------------------------------------
 // 3x3 window and the filter
@@ -71,7 +75,7 @@ __device__ __forceinline__ std::uint8_t Sobel(const Row& top, const Row& mid,
 }
 
 // ---------------------------------------------------------------------------
-// Loading window rows: global memory, texture, shared tile, warp shuffles
+// Loading window rows: global memory, shared tile, warp shuffles
 // ---------------------------------------------------------------------------
 
 // Columns x - 1, x and x + 1 of image row y, with both coordinates clamped
@@ -111,52 +115,46 @@ __device__ __forceinline__ Row ShuffleRow(const std::uint8_t* __restrict__ gray,
   return {left, center, right};
 }
 
-// Pixel at (x, y) as one byte, read with tex2D. The border address mode
-// returns 0 outside the image, so no bounds check is needed.
-__device__ __forceinline__ int Fetch(cudaTextureObject_t texture, int x,
-                                     int y) {
-  return tex2D<std::uint8_t>(texture, static_cast<float>(x),
-                             static_cast<float>(y));
-}
-
-__device__ __forceinline__ Row FetchRow(cudaTextureObject_t texture, int x,
-                                        int y) {
-  return {Fetch(texture, x - 1, y), Fetch(texture, x, y),
-          Fetch(texture, x + 1, y)};
-}
-
 // Columns x - 1, x and x + 1 of a tile row. The caller keeps them in bounds.
 __device__ __forceinline__ Row LoadRow(const std::uint8_t* row, int x) {
   return {row[x - 1], row[x], row[x + 1]};
 }
 
-// Tile cell source for SobelShared. Cells outside the image get 0: they only
-// feed border pixels, which are zeroed anyway.
-__device__ __forceinline__ std::uint8_t TilePixel(const std::uint8_t* gray,
-                                                  int width, int height, int x,
-                                                  int y) {
-  const bool inside = x >= 0 && x < width && y >= 0 && y < height;
-  return inside ? gray[PixelIndex(x, y, width)] : 0;
-}
+// Loads the block's tile from global memory: tile[r][c] is image pixel
+// (x0 - 1 + c, y0 - 1 + r), where (x0, y0) is the block's first output pixel.
+// Cells outside the image get 0: they only feed border pixels, which are
+// zeroed anyway.
+//
+// Body, columns 1..32: warp w loads tile rows w, w + 8, w + 16, ..., so each
+// load reads 32 consecutive bytes of one image row with all 32 lanes active.
+// Halo columns 0 and 33: thread t < 2 * tile_height loads one cell; these
+// reads are scattered over rows, but there are only two per tile row.
+template <int rows>
+__device__ __forceinline__ void LoadTile(const std::uint8_t* gray, int width,
+                                         int height,
+                                         std::uint8_t (*tile)[tile_width]) {
+  constexpr int tile_height = tile_block_y * rows + 2;
+  static_assert(2 * tile_height <= tile_block_x * tile_block_y,
+                "one pass must cover both halo columns");
+  const int x0 = blockIdx.x * tile_block_x;
+  const int y0 = blockIdx.y * tile_block_y * rows;
 
-// The texture returns 0 outside the image by itself.
-__device__ __forceinline__ std::uint8_t TilePixel(cudaTextureObject_t texture,
-                                                  int /*width*/, int /*height*/,
-                                                  int x, int y) {
-  return static_cast<std::uint8_t>(Fetch(texture, x, y));
-}
+  const int x = x0 + threadIdx.x;
+  for (int r = threadIdx.y; r < tile_height; r += tile_block_y) {
+    const int y = y0 - 1 + r;
+    const bool inside = x < width && y >= 0 && y < height;
+    tile[r][threadIdx.x + 1] =
+        inside ? gray[static_cast<std::size_t>(y) * width + x] : 0;
+  }
 
-// Copies the tile and its halo from the image (a pointer or a texture).
-template <typename Source>
-__device__ __forceinline__ void LoadTile(Source source, int width, int height,
-                                         std::uint8_t* tile, int tile_width,
-                                         int tile_height, int origin_x,
-                                         int origin_y) {
-  for (int ty = threadIdx.y; ty < tile_height; ty += blockDim.y) {
-    for (int tx = threadIdx.x; tx < tile_width; tx += blockDim.x) {
-      tile[ty * tile_width + tx] =
-          TilePixel(source, width, height, origin_x + tx, origin_y + ty);
-    }
+  const int t = threadIdx.y * tile_block_x + threadIdx.x;
+  if (t < 2 * tile_height) {
+    const int r = t % tile_height;
+    const int c = t < tile_height ? 0 : tile_width - 1;
+    const int hx = x0 - 1 + c;
+    const int hy = y0 - 1 + r;
+    const bool inside = hx >= 0 && hx < width && hy >= 0 && hy < height;
+    tile[r][c] = inside ? gray[static_cast<std::size_t>(hy) * width + hx] : 0;
   }
 }
 
@@ -208,67 +206,35 @@ __global__ void SobelGlobal(const std::uint8_t* __restrict__ gray,
   }
 }
 
-// Same as SobelGlobal, but the window is read through the texture cache.
-// Neighbours outside the image come back as 0, so there is no clamping.
+// A 32 x 8 block owns 32 x (8 * rows) output pixels. It loads them into a
+// static shared tile together with a 1-pixel halo, corners included, then
+// each thread slides its window down `rows` tile rows, as in SobelGlobal.
+// The block shape is fixed at compile time.
 template <int rows>
-__global__ void SobelTexture(cudaTextureObject_t texture,
-                             std::uint8_t* __restrict__ edges, int width,
-                             int height) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int first_y = (blockIdx.y * blockDim.y + threadIdx.y) * rows;
-  if (x >= width || first_y >= height) {
+__global__ void __launch_bounds__(tile_block_x* tile_block_y)
+    SobelShared(const std::uint8_t* __restrict__ gray,
+                std::uint8_t* __restrict__ edges, int width, int height) {
+  __shared__ std::uint8_t tile[tile_block_y * rows + 2][tile_width];
+  LoadTile<rows>(gray, width, height, tile);
+  // Every thread must reach the barrier, including those outside the image.
+  __syncthreads();
+
+  const int tx = threadIdx.x + 1;  // tile column of this thread's pixels
+  const int first_ty = threadIdx.y * rows + 1;
+  const int x = blockIdx.x * tile_block_x + threadIdx.x;
+  const int first_y = blockIdx.y * tile_block_y * rows + threadIdx.y * rows;
+  if (x >= width) {
     return;
   }
-  Row top = FetchRow(texture, x, first_y - 1);
-  Row mid = FetchRow(texture, x, first_y);
+  Row top = LoadRow(tile[first_ty - 1], tx);
+  Row mid = LoadRow(tile[first_ty], tx);
 #pragma unroll
   for (int i = 0; i < rows; ++i) {
     const int y = first_y + i;
     if (y >= height) {
       return;
     }
-    const Row bottom = FetchRow(texture, x, y + 1);
-    const bool inside = IsInterior(x, y, width, height);
-    edges[PixelIndex(x, y, width)] = inside ? Sobel(top, mid, bottom) : 0;
-    top = mid;
-    mid = bottom;
-  }
-}
-
-// The block owns blockDim.x x (blockDim.y * rows) output pixels. It loads them
-// into shared memory together with a 1-pixel halo on every side, corners
-// included; tile cell (0, 0) is image pixel (origin_x, origin_y). After the
-// barrier each thread slides its window down `rows` tile rows, as in
-// SobelGlobal. Source is the image pointer (shared mode) or the texture
-// object (texture-shared mode).
-template <int rows, typename Source>
-__global__ void SobelShared(Source source, std::uint8_t* __restrict__ edges,
-                            int width, int height) {
-  extern __shared__ std::uint8_t tile[];
-  const int tile_width = blockDim.x + 2;
-  const int tile_height = blockDim.y * rows + 2;
-  const int origin_x = static_cast<int>(blockIdx.x * blockDim.x) - 1;
-  const int origin_y = static_cast<int>(blockIdx.y * blockDim.y * rows) - 1;
-  LoadTile(source, width, height, tile, tile_width, tile_height, origin_x,
-           origin_y);
-  // Every thread must reach the barrier, including those outside the image.
-  __syncthreads();
-
-  const int tx = threadIdx.x + 1;  // tile column of this thread's pixels
-  const int first_ty = threadIdx.y * rows + 1;
-  const int x = origin_x + tx;
-  if (x >= width) {
-    return;
-  }
-  Row top = LoadRow(tile + (first_ty - 1) * tile_width, tx);
-  Row mid = LoadRow(tile + first_ty * tile_width, tx);
-#pragma unroll
-  for (int i = 0; i < rows; ++i) {
-    const int y = origin_y + first_ty + i;
-    if (y >= height) {
-      return;
-    }
-    const Row bottom = LoadRow(tile + (first_ty + i + 1) * tile_width, tx);
+    const Row bottom = LoadRow(tile[first_ty + i + 1], tx);
     const bool inside = IsInterior(x, y, width, height);
     edges[PixelIndex(x, y, width)] = inside ? Sobel(top, mid, bottom) : 0;
     top = mid;
@@ -287,7 +253,7 @@ __global__ void SobelShuffle(const std::uint8_t* __restrict__ gray,
                              int height) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   const int first_y = (blockIdx.y * blockDim.y + threadIdx.y) * rows;
-  const int lane = static_cast<int>(threadIdx.x) % warp_size;
+  const int lane = threadIdx.x % warp_size;
   Row top = ShuffleRow(gray, width, height, x, first_y - 1, lane);
   Row mid = ShuffleRow(gray, width, height, x, first_y, lane);
 #pragma unroll
@@ -309,27 +275,16 @@ __global__ void SobelShuffle(const std::uint8_t* __restrict__ gray,
 
 template <int rows>
 void LaunchSobelRows(Mode mode, const std::uint8_t* d_gray,
-                     cudaTextureObject_t texture, std::uint8_t* d_edges,
-                     int width, int height, dim3 block) {
+                     std::uint8_t* d_edges, int width, int height, dim3 block) {
   const unsigned block_rows = block.y * rows;
   const dim3 grid((width + block.x - 1) / block.x,
                   (height + block_rows - 1) / block_rows);
-  const std::size_t tile_bytes =
-      static_cast<std::size_t>(block.x + 2) * (block_rows + 2);
   switch (mode) {
     case Mode::Global:
       SobelGlobal<rows><<<grid, block>>>(d_gray, d_edges, width, height);
       break;
     case Mode::Shared:
-      SobelShared<rows>
-          <<<grid, block, tile_bytes>>>(d_gray, d_edges, width, height);
-      break;
-    case Mode::Texture:
-      SobelTexture<rows><<<grid, block>>>(texture, d_edges, width, height);
-      break;
-    case Mode::TextureShared:
-      SobelShared<rows>
-          <<<grid, block, tile_bytes>>>(texture, d_edges, width, height);
+      SobelShared<rows><<<grid, block>>>(d_gray, d_edges, width, height);
       break;
     case Mode::Shuffle:
       SobelShuffle<rows><<<grid, block>>>(d_gray, d_edges, width, height);
@@ -345,18 +300,10 @@ const char* ModeName(Mode mode) {
       return "global";
     case Mode::Shared:
       return "shared";
-    case Mode::Texture:
-      return "texture";
-    case Mode::TextureShared:
-      return "texture-shared";
     case Mode::Shuffle:
       return "shuffle";
   }
   return "unknown";
-}
-
-bool UsesTexture(Mode mode) {
-  return mode == Mode::Texture || mode == Mode::TextureShared;
 }
 
 bool IsSupportedRows(int rows_per_thread) {
@@ -373,24 +320,27 @@ void LaunchGrayscale(const std::uint8_t* d_rgb, std::uint8_t* d_gray, int width,
   CUDA_CHECK(cudaGetLastError());
 }
 
-void LaunchSobel(Mode mode, const std::uint8_t* d_gray,
-                 cudaTextureObject_t texture, std::uint8_t* d_edges, int width,
-                 int height, dim3 block, int rows_per_thread) {
+void LaunchSobel(Mode mode, const std::uint8_t* d_gray, std::uint8_t* d_edges,
+                 int width, int height, dim3 block, int rows_per_thread) {
   if (mode == Mode::Shuffle && block.x % warp_size != 0) {
     throw RuntimeFailure("shuffle mode needs a block with x % 32 == 0");
   }
+  if (mode == Mode::Shared &&
+      (block.x != tile_block_x || block.y != tile_block_y)) {
+    throw RuntimeFailure("shared mode needs a 32x8 block");
+  }
   switch (rows_per_thread) {
     case 1:
-      LaunchSobelRows<1>(mode, d_gray, texture, d_edges, width, height, block);
+      LaunchSobelRows<1>(mode, d_gray, d_edges, width, height, block);
       break;
     case 2:
-      LaunchSobelRows<2>(mode, d_gray, texture, d_edges, width, height, block);
+      LaunchSobelRows<2>(mode, d_gray, d_edges, width, height, block);
       break;
     case 4:
-      LaunchSobelRows<4>(mode, d_gray, texture, d_edges, width, height, block);
+      LaunchSobelRows<4>(mode, d_gray, d_edges, width, height, block);
       break;
     case 8:
-      LaunchSobelRows<8>(mode, d_gray, texture, d_edges, width, height, block);
+      LaunchSobelRows<8>(mode, d_gray, d_edges, width, height, block);
       break;
     default:
       throw RuntimeFailure("unsupported rows_per_thread");

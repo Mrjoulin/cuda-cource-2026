@@ -17,7 +17,7 @@ configure_file(vendor/lodepng.source ${LODEPNG_DIR}/lodepng.cpp COPYONLY)
 
 # Kernels and PNG I/O, shared by both executables. -lineinfo lets Nsight Compute map counters to
 # source lines and does not change the generated code.
-add_library(lab3_core STATIC src/sobel.cu src/gray_texture.cu src/cuda_utils.cpp src/image_io.cpp
+add_library(lab3_core STATIC src/sobel.cu src/cuda_utils.cpp src/image_io.cpp
                              ${LODEPNG_DIR}/lodepng.cpp)
 target_include_directories(lab3_core PUBLIC include ${LODEPNG_DIR})
 target_link_libraries(lab3_core PUBLIC CUDA::cudart)

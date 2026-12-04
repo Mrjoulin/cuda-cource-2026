@@ -20,9 +20,18 @@ from PIL import Image
 from scipy import ndimage
 
 TOLERANCE = 5  # max allowed difference inside the frame, from the task
-MODES = ("global", "shared", "texture", "texture-shared", "shuffle")
+MODES = ("global", "shared", "shuffle")
 # (block, rows); None keeps the program default (32x8, 8 rows)
-CONFIGS = ((None, None), ("32x8", "1"), ("16x16", "2"), ("32x32", "4"), ("7x5", "8"), ("7x5", "1"))
+CONFIGS = (
+    (None, None),
+    ("32x8", "1"),
+    ("32x8", "2"),
+    ("32x8", "4"),
+    ("16x16", "2"),
+    ("32x32", "4"),
+    ("7x5", "8"),
+    ("7x5", "1"),
+)
 EXPECTED: dict[Path, np.ndarray] = {}  # reference output for every written test PNG
 KX = np.array([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]])
 KY = KX.T
@@ -93,7 +102,7 @@ def run_case(binary: str, input_path: Path, mode: str, block: str | None, rows: 
 
 
 def check_images(binary: str, photo: str, folder: Path) -> int:
-    print(f"{'case':<22} {'size':>9} ch {'mode':<14} {'block':<5} rows max_err bad result")
+    print(f"{'case':<22} {'size':>9} ch {'mode':<8} {'block':<5} rows max_err bad result")
     failures = 0
     for number, (name, pixels) in enumerate(test_images(photo)):
         input_path = folder / f"case{number}.png"
@@ -103,15 +112,17 @@ def check_images(binary: str, photo: str, folder: Path) -> int:
         channels = 1 if pixels.ndim == 2 else 3
         for mode in MODES:
             for block, rows in CONFIGS:
-                # shuffle needs block.x % 32 == 0, the others run everywhere
+                # shuffle needs block.x % 32 == 0, shared a 32x8 block
                 if mode == "shuffle" and block is not None and int(block.split("x")[0]) % 32 != 0:
+                    continue
+                if mode == "shared" and block not in (None, "32x8"):
                     continue
                 stats = run_case(binary, input_path, mode, block, rows)
                 ok = stats is not None and stats[0] and stats[1] <= TOLERANCE
                 failures += not ok
                 max_err, bad = (stats[1], stats[2]) if stats else ("-", "-")
                 print(
-                    f"{name:<22} {size:>9} {channels:>2} {mode:<14} {block or '32x8':<5} "
+                    f"{name:<22} {size:>9} {channels:>2} {mode:<8} {block or '32x8':<5} "
                     f"{rows or '8':>4} {max_err:>7} {bad:>3} {'ok' if ok else 'FAIL'}"
                 )
     return failures
@@ -140,6 +151,11 @@ def check_errors(binary: str, folder: Path) -> int:
         (
             "shuffle with block 16x16",
             ["--input", ok, "--output", out, "--mode", "shuffle", "--block", "16x16"],
+            2,
+        ),
+        (
+            "shared with block 16x16",
+            ["--input", ok, "--output", out, "--mode", "shared", "--block", "16x16"],
             2,
         ),
         ("rows 3", ["--input", ok, "--output", out, "--rows", "3"], 2),
