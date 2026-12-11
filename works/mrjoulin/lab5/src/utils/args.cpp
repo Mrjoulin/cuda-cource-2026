@@ -138,7 +138,7 @@ void PrintUsage(const char* program) {
       "\n"
       "Training options (defaults):\n"
       "  --val <file>      validation set, evaluated after every epoch\n"
-      "  --epochs N        epochs (enough for %lld samples, at most %d)\n"
+      "  --epochs N        epochs (enough for %d updates)\n"
       "  --batch N         mini-batch size (%d); the last batch of an\n"
       "                    epoch takes the remaining samples\n"
       "  --lr X            peak learning rate (%g), 5%% linear warm-up,\n"
@@ -155,7 +155,7 @@ void PrintUsage(const char* program) {
       "Exit codes: 0 success, 1 runtime error or --output naming an input\n"
       "or the checkpoint, 2 bad arguments or input (also a missing or\n"
       "broken checkpoint).\n",
-      program, program, program, checkpoint_name, auto_samples, auto_max_epochs,
+      program, program, program, checkpoint_name, default_updates,
       default_batch, static_cast<double>(default_lr), default_seed,
       default_time_limit);
 }

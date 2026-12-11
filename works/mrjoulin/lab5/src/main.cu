@@ -32,17 +32,26 @@ namespace {
 
 constexpr int exit_bad_input = 2;
 constexpr double ms_per_s = 1000.0;
+constexpr int log_lines = 30;
 
-// Epochs until the last one or the first that ends past the time limit.
+// Epochs until the last one or the first that ends past the time limit. At
+// most about log_lines epochs are logged, each log line waits for the GPU.
+// Without it the host runs at most one epoch ahead: the pageable upload of
+// the next epoch waits for the previous one.
 void TrainEpochs(Trainer& trainer, const GpuDataset* val_gpu,
                  double time_limit) {
   const Clock::time_point start = Clock::now();
-  for (int epoch = 1; epoch <= trainer.Epochs(); ++epoch) {
+  const int epochs = trainer.Epochs();
+  const int log_every = std::max(1, epochs / log_lines);
+  for (int epoch = 1; epoch <= epochs; ++epoch) {
     trainer.RunEpoch();
-    const EpochStats stats = trainer.LastEpoch();
-    const double elapsed = MsSince(start) / ms_per_s;
-    PrintEpoch(epoch, stats, trainer, val_gpu, elapsed);
-    if (time_limit > 0.0 && elapsed > time_limit && epoch < trainer.Epochs()) {
+    const bool stop = time_limit > 0.0 &&
+                      MsSince(start) / ms_per_s > time_limit && epoch < epochs;
+    if (epoch % log_every == 0 || epoch == epochs || stop) {
+      const EpochStats stats = trainer.LastEpoch();
+      PrintEpoch(epoch, stats, trainer, val_gpu, MsSince(start) / ms_per_s);
+    }
+    if (stop) {
       std::printf("time limit %.0f s reached, stopping after epoch %d\n",
                   time_limit, epoch);
       break;

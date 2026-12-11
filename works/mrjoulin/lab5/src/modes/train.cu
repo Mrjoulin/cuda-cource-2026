@@ -29,8 +29,8 @@ int EpochsFor(const TrainConfig& config, int count) {
   if (config.epochs > 0) {
     return config.epochs;
   }
-  const long long needed = (auto_samples + count - 1) / count;
-  return static_cast<int>(std::clamp<long long>(needed, 1, auto_max_epochs));
+  const int batches = (count + config.batch - 1) / config.batch;
+  return (default_updates + batches - 1) / batches;
 }
 
 Normalization ComputeNormalization(const Dataset& data) {

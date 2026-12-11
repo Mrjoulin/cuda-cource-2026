@@ -299,10 +299,10 @@ def log_value(text: str, key: str) -> float:
     return float(text.split(f"{key}=")[-1].split()[0])
 
 
-def check_default_run(build: Path, tmp: Path) -> None:
+def check_default_run(build: Path, tmp: Path, name: str, *synth: str) -> None:
     """As the grader: train with no options, eval with and without --mode, limits."""
-    work = tmp / "synth"
-    run([sys.executable, LAB / "tests" / "make_synth.py", "--out", work, "--train", "3000"])
+    work = tmp / name
+    run([sys.executable, LAB / "tests" / "make_synth.py", "--out", work, *synth])
     proc, mib, wall = measured(
         [
             build / "submission",
@@ -314,9 +314,8 @@ def check_default_run(build: Path, tmp: Path) -> None:
             work / "model.ckpt",
         ]
     )
-    report(
-        "train default (synthetic, 3000 images)", proc.returncode == 0, proc.stdout.splitlines()[-2]
-    )
+    print(f"    {name}: make_synth.py {' '.join(synth)}")
+    report("train default", proc.returncode == 0, proc.stdout.splitlines()[-2])
     report("train time < 60 s", wall < 60, f"{wall:.1f} s")
     report("train VRAM < 512 MiB", mib < 512, f"{mib} MiB")
     size = (work / "model.ckpt").stat().st_size
@@ -503,7 +502,22 @@ def main() -> None:
         check_net(build, tmp, n=7, steps=2)
         check_net(build, tmp, n=64)
         check_net(build, tmp, n=64, algo="fixed")
-        check_default_run(build, tmp)
+        check_default_run(build, tmp, "synth", "--train", "3000")
+        # A few hundred images: the update budget, not the epoch count, must decide.
+        check_default_run(build, tmp, "tiny100", "--train", "200", "--test", "500")
+        check_default_run(
+            build,
+            tmp,
+            "tiny10",
+            "--train",
+            "200",
+            "--classes",
+            "10",
+            "--noise",
+            "80",
+            "--shift",
+            "4",
+        )
         check_overfit(build, tmp)
         check_partial_and_determinism(build, tmp)
         check_errors(build, tmp)

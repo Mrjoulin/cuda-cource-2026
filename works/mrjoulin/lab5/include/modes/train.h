@@ -22,10 +22,11 @@ namespace lab5 {
 constexpr int default_batch = 64;
 constexpr float default_lr = 0.02f;
 constexpr std::uint32_t default_seed = 2026;
-/** Without --epochs: enough epochs for this many samples, at most ... */
-constexpr long long auto_samples = 150000;
-/** ... and at most this many epochs. */
-constexpr int auto_max_epochs = 30;
+/**
+ * Without --epochs: whole epochs until at least this many updates, so that a
+ * set of a few hundred images trains as long as a large one.
+ */
+constexpr int default_updates = 1500;
 /** Training stops after the epoch that crosses this many seconds. */
 constexpr double default_time_limit = 40.0;
 /** Share of the updates with a linear learning-rate warm-up. */
@@ -33,7 +34,7 @@ constexpr double warmup_share = 0.05;
 
 struct TrainConfig {
   int batch = default_batch;
-  int epochs = 0;  // 0: chosen from auto_samples and auto_max_epochs
+  int epochs = 0;  // 0: enough epochs for default_updates
   float lr = default_lr;
   SgdConfig sgd;
   std::uint32_t seed = default_seed;
